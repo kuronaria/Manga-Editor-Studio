@@ -9,6 +9,8 @@ typeset the translation.
 > **Status: 0.1.1 (alpha).** This is a personal project and still rough. Expect
 > bugs and breaking changes.
 
+Version history: see [CHANGELOG.md](CHANGELOG.md).
+
 ## What it does
 
 - Open one or more pages (drag & drop or file picker), shown as a page queue.
