@@ -61,6 +61,7 @@
       <button id="btn-100"    class="px-3 py-1.5 text-sm rounded bg-gray-700 hover:bg-gray-600">100%</button>
       <button id="btn-glossary" class="px-3 py-1.5 text-sm rounded bg-gray-700 hover:bg-gray-600" title="Glossary: fixed term translations (names/skills/terms)">Glossary</button>
       <button id="btn-proxy" class="px-3 py-1.5 text-sm rounded bg-gray-700 hover:bg-gray-600" title="Proxy / LLM connection (base URL + API key + model)">Proxy</button>
+      <button id="btn-detect" class="px-3 py-1.5 text-sm rounded bg-gray-700 hover:bg-gray-600" title="Detection settings (box size / threshold)">Detect</button>
       <button id="btn-autotl" class="px-3 py-1.5 text-sm rounded bg-purple-600 hover:bg-purple-700 disabled:opacity-40" disabled title="Auto-translate whole page: local detect + Gemini">Auto-TL</button>
       <button id="btn-export" class="px-3 py-1.5 text-sm rounded bg-green-600 hover:bg-green-700 disabled:opacity-40" disabled>Export PNG</button>
       <div class="ml-auto text-xs text-gray-400 whitespace-nowrap">
@@ -135,6 +136,10 @@
               <input id="tp-lh" type="number" min="0.6" max="3" step="0.05" class="w-full text-sm rounded bg-gray-900 border border-gray-600 p-1.5">
             </div>
           </div>
+
+          <label class="flex items-center gap-2 text-xs mb-2">
+            <input type="checkbox" id="tp-autofit" checked class="accent-blue-500"> Auto-fit text to box
+          </label>
 
           <label class="block text-[11px] text-gray-400 mb-1">Align</label>
           <div class="flex gap-1 mb-2">
@@ -259,6 +264,46 @@
         <button id="px-clear" class="text-xs rounded bg-gray-700 hover:bg-gray-600 px-3 py-1.5">Clear</button>
         <span id="px-status" class="text-[11px] text-gray-500"></span>
         <button id="px-save" class="ml-auto text-xs rounded bg-blue-600 hover:bg-blue-700 px-4 py-1.5">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Detection settings modal -->
+  <div id="detect-modal" class="hidden fixed inset-0 z-50 bg-black/60 flex items-center justify-center">
+    <div class="bg-gray-800 border border-gray-600 rounded-lg w-[420px] flex flex-col shadow-xl">
+      <div class="flex items-center justify-between px-4 py-3 border-b border-gray-700">
+        <h2 class="text-sm font-semibold">Detection settings</h2>
+        <button id="dt-close" class="text-gray-400 hover:text-white text-xl leading-none">&times;</button>
+      </div>
+      <div class="px-4 py-3 space-y-3">
+        <div>
+          <label class="block text-[11px] text-gray-400 mb-1">Detection size (px) — lower = faster, rougher</label>
+          <input id="dt-size" type="number" min="512" max="4096" step="128" class="gl-cell">
+        </div>
+        <div>
+          <label class="block text-[11px] text-gray-400 mb-1">Box threshold (0–1) — lower catches fainter text</label>
+          <input id="dt-box" type="number" min="0.1" max="0.95" step="0.05" class="gl-cell">
+        </div>
+        <div>
+          <label class="block text-[11px] text-gray-400 mb-1">Unclip ratio — higher = bigger boxes around text</label>
+          <input id="dt-unclip" type="number" min="1" max="4" step="0.1" class="gl-cell">
+        </div>
+        <div>
+          <label class="block text-[11px] text-gray-400 mb-1">Clean quality (inpainter)</label>
+          <select id="dt-inpaint" class="gl-cell">
+            <option value="lama_large">Best — Lama Large</option>
+            <option value="lama_mpe">Fast — Lama MPE (lighter)</option>
+          </select>
+        </div>
+        <p class="text-[11px] text-gray-500 leading-relaxed">
+          Applies to Auto-TL and local OCR. Boxes too tight → raise Unclip. Missing faint text →
+          lower Box threshold. Need speed → lower Detection size. Defaults: 2048 / 0.70 / 2.3.
+        </p>
+      </div>
+      <div class="flex items-center gap-2 px-4 py-3 border-t border-gray-700">
+        <button id="dt-reset" class="text-xs rounded bg-gray-700 hover:bg-gray-600 px-3 py-1.5">Reset</button>
+        <span id="dt-status" class="text-[11px] text-gray-500"></span>
+        <button id="dt-save" class="ml-auto text-xs rounded bg-blue-600 hover:bg-blue-700 px-4 py-1.5">Save</button>
       </div>
     </div>
   </div>
@@ -445,24 +490,46 @@
           align: 'center', verticalAlign: 'middle', wrap: 'word', lineHeight: 1.1 });
         text.setAttr('source', opts.source || '');
         text.setAttr('romaji', opts.romaji || '');
+        text.setAttr('maxFont', 24);
         group.add(rect, text);
         group.on('transformend', () => {
           const sx = group.scaleX(), sy = group.scaleY();
           group.scale({ x: 1, y: 1 });
           const nw = Math.max(20, rect.width() * sx), nh = Math.max(20, rect.height() * sy);
           rect.width(nw); rect.height(nh);
-          text.width(nw - 2 * PAD); text.height(nh - 2 * PAD);
-          textLayer.batchDraw();
+          applyFit(group);
         });
         group.on('click tap', (e) => { e.cancelBubble = true; selectNode(group); });
         group.on('dblclick dbltap', () => document.getElementById('tp-text').focus());
         group.on('mouseenter', () => { if (currentTool === 'select') stageWrap.style.cursor = 'move'; });
         group.on('mouseleave', () => { if (currentTool === 'select') stageWrap.style.cursor = 'default'; });
         textLayer.add(group);
+        applyFit(group);
         if (opts.select !== false) selectNode(group);
         textLayer.batchDraw();
         return group;
       }
+
+      // Auto-fit: shrink the box text so it fits the box height (down to 8px),
+      // using the box's "maxFont" as the ceiling. Honors the Auto-fit toggle.
+      let autoFit = true;
+      function applyFit(group) {
+        if (!group) return;
+        const t = group.findOne('.boxtext'), rect = group.findOne('.boxrect');
+        if (!t || !rect) return;
+        const maxF = +t.getAttr('maxFont') || 24;
+        const availW = Math.max(8, rect.width() - 2 * PAD), availH = Math.max(8, rect.height() - 2 * PAD);
+        t.width(availW);
+        t.height('auto');            // measure wrapped content height
+        t.fontSize(maxF);
+        if (autoFit) {
+          let fs = maxF, guard = 400;
+          while (fs > 8 && t.height() > availH && guard-- > 0) { fs -= 1; t.fontSize(fs); }
+        }
+        t.height(availH);            // restore box height for vertical centering
+        textLayer.batchDraw();
+      }
+      function applyFitSelected() { if (selected) applyFit(selected); }
 
       // ---------- Two-click placement ----------
       let placing = false, c1 = null, preview = null;
@@ -522,7 +589,7 @@
         document.getElementById('tp-romaji').textContent = rj ? ('romaji: ' + rj) : '';
         tpText.value = t.text();
         tpFont.value = t.fontFamily();
-        tpSize.value = Math.round(t.fontSize());
+        tpSize.value = Math.round(+t.getAttr('maxFont') || t.fontSize());
         tpLh.value = t.lineHeight();
         tpFill.value = (t.fill() || '#000000').slice(0, 7);
         tpStroke.value = (t.stroke() || '#ffffff').slice(0, 7);
@@ -531,10 +598,14 @@
       }
       function withText(fn) { if (selected) { fn(innerText(selected)); textLayer.batchDraw(); } }
       tpSource.addEventListener('input', () => withText(t => t.setAttr('source', tpSource.value)));
-      tpText.addEventListener('input', () => withText(t => t.text(tpText.value)));
-      tpFont.addEventListener('change', () => withText(t => t.fontFamily(tpFont.value)));
-      tpSize.addEventListener('input', () => withText(t => t.fontSize(+tpSize.value || 24)));
-      tpLh.addEventListener('input', () => withText(t => t.lineHeight(+tpLh.value || 1.1)));
+      tpText.addEventListener('input', () => { withText(t => t.text(tpText.value)); applyFitSelected(); });
+      tpFont.addEventListener('change', () => { withText(t => t.fontFamily(tpFont.value)); applyFitSelected(); });
+      tpSize.addEventListener('input', () => { withText(t => t.setAttr('maxFont', +tpSize.value || 24)); applyFitSelected(); });
+      tpLh.addEventListener('input', () => { withText(t => t.lineHeight(+tpLh.value || 1.1)); applyFitSelected(); });
+      document.getElementById('tp-autofit').addEventListener('change', (e) => {
+        autoFit = e.target.checked;
+        textLayer.getChildren().filter(n => n.name && n.name() === 'tbox').forEach(applyFit);
+      });
       tpFill.addEventListener('input', () => withText(t => t.fill(tpFill.value)));
       tpStroke.addEventListener('input', () => withText(t => t.stroke(tpStroke.value)));
       tpStrokeW.addEventListener('input', () => withText(t => t.strokeWidth(+tpStrokeW.value || 0)));
@@ -574,6 +645,7 @@
         try {
           const fd = new FormData();
           fd.append('image', blob, 'crop.png');
+          let cleaned = false;   // set true when the box region is already cleaned
           if (provider === 'proxy') {
             if (!proxyReady()) { alert('Proxy not set. Open the "Proxy" button and enter an API key + model.'); return; }
             fd.append('target_lang', 'English');
@@ -594,7 +666,11 @@
             const useMtl = provider === 'local_mtl';
             const cfg = useMtl ? { translator: { translator: 'sugoi', target_lang: 'ENG' } }
                                : { translator: { translator: 'none' } };
+            Object.assign(cfg, detectorBlock(), inpainterBlock());
             fd.append('config', JSON.stringify(cfg));
+            // OCR-only path: ask for the cleaned region in the SAME call (no text
+            // is rendered when translator = none, so ctx.result is a clean patch).
+            if (!useMtl) fd.append('include_cleaned', 'true');
             const res = await fetch('translate/with-form/ocr', { method: 'POST', body: fd });
             if (!res.ok) throw new Error('HTTP ' + res.status);
             const data = await res.json();
@@ -605,10 +681,12 @@
             if (selected === target) romajiEl.textContent = '';
             if (ocr) { applyTarget(t => t.setAttr('source', ocr)); if (selected === target) tpSource.value = ocr; }
             if (useMtl && tl) { applyTarget(t => t.text(tl)); if (selected === target) tpText.value = tl; }
+            if (data.cleaned) { await addCleanPatch(data.cleaned, sx, sy, sw, sh); cleaned = true; }
             if (!ocr) alert('No text detected in this box.');
           }
-          // auto-clean the box region so the original Japanese is removed
-          await inpaintRegion(sx, sy, sw, sh);
+          applyFit(target);
+          // auto-clean the box region (skipped if the OCR call already returned a clean patch)
+          if (!cleaned) await inpaintRegion(sx, sy, sw, sh);
         } catch (err) {
           alert('OCR failed: ' + err.message + '\nMake sure the server is running.');
         } finally {
@@ -616,6 +694,19 @@
         }
       }
       ocrBtn.addEventListener('click', runOcr);
+
+      // Composite a cleaned region (data URL) onto the Clean layer
+      function addCleanPatch(dataUrl, x, y, w, h) {
+        return new Promise(res => {
+          const im = new Image();
+          im.onload = () => {
+            cleanLayer.add(new Konva.Image({ image: im, x, y, width: w, height: h, name: 'cleanpatch' }));
+            cleanLayer.batchDraw(); res();
+          };
+          im.onerror = () => res();
+          im.src = dataUrl;
+        });
+      }
 
       // ---------- Inpaint: clean + redraw a region via the ML inpainter ----------
       async function inpaintRegion(x, y, w, h) {
@@ -638,7 +729,7 @@
           const fd = new FormData();
           fd.append('image', blob, 'crop.png');
           // translator "none" => detect + inpaint, no text drawn => a clean patch
-          fd.append('config', JSON.stringify({ translator: { translator: 'none' } }));
+          fd.append('config', JSON.stringify(Object.assign({ translator: { translator: 'none' } }, detectorBlock(), inpainterBlock())));
           const res = await fetch('translate/with-form/image', { method: 'POST', body: fd });
           if (!res.ok) { const t = await res.text().catch(() => ''); throw new Error('HTTP ' + res.status + ' ' + t.slice(0, 160)); }
           const outUrl = URL.createObjectURL(await res.blob());
@@ -678,7 +769,7 @@
           // 2) local detect + OCR -> accurate boxes + Japanese text
           const fd = new FormData();
           fd.append('image', blob, 'page.png');
-          fd.append('config', JSON.stringify({ translator: { translator: 'none' } }));
+          fd.append('config', JSON.stringify(Object.assign({ translator: { translator: 'none' } }, detectorBlock(), inpainterBlock())));
           fd.append('include_cleaned', 'true');
           const r1 = await fetch('translate/with-form/ocr', { method: 'POST', body: fd });
           const d1 = await r1.json();
@@ -916,6 +1007,29 @@
         pxBase.value = ''; pxKey.value = ''; pxModel.value = '';
         pxStatus.textContent = 'Cleared';
       });
+
+      // ---------- Detection settings (per browser tab) ----------
+      const DET_DEFAULT = { detection_size: 2048, box_threshold: 0.7, unclip_ratio: 2.3, inpainter: 'lama_large' };
+      let detCfg = Object.assign({}, DET_DEFAULT);
+      try { const s = sessionStorage.getItem('echoes-detect'); if (s) detCfg = Object.assign(detCfg, JSON.parse(s)); } catch (e) {}
+      function detectorBlock() {
+        return { detector: { detection_size: +detCfg.detection_size, box_threshold: +detCfg.box_threshold, unclip_ratio: +detCfg.unclip_ratio } };
+      }
+      function inpainterBlock() {
+        return { inpainter: { inpainter: detCfg.inpainter || 'lama_large' } };
+      }
+      const dtModal = document.getElementById('detect-modal');
+      const dtSize = document.getElementById('dt-size'), dtBox = document.getElementById('dt-box'),
+            dtUnclip = document.getElementById('dt-unclip'), dtStatus = document.getElementById('dt-status');
+      function dtFill() { dtSize.value = detCfg.detection_size; dtBox.value = detCfg.box_threshold; dtUnclip.value = detCfg.unclip_ratio; document.getElementById('dt-inpaint').value = detCfg.inpainter || 'lama_large'; }
+      document.getElementById('btn-detect').addEventListener('click', () => { dtFill(); dtStatus.textContent = ''; dtModal.classList.remove('hidden'); });
+      document.getElementById('dt-close').addEventListener('click', () => dtModal.classList.add('hidden'));
+      document.getElementById('dt-save').addEventListener('click', () => {
+        detCfg = { detection_size: +dtSize.value || 2048, box_threshold: +dtBox.value || 0.7, unclip_ratio: +dtUnclip.value || 2.3, inpainter: document.getElementById('dt-inpaint').value || 'lama_large' };
+        try { sessionStorage.setItem('echoes-detect', JSON.stringify(detCfg)); } catch (e) {}
+        dtStatus.textContent = 'Saved'; setTimeout(() => dtModal.classList.add('hidden'), 300);
+      });
+      document.getElementById('dt-reset').addEventListener('click', () => { detCfg = Object.assign({}, DET_DEFAULT); dtFill(); dtStatus.textContent = 'Reset'; });
 
       setTool('select'); updateZoomLabel(1); renderPageList();
     })();

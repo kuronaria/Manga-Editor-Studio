@@ -190,6 +190,72 @@ def _loose_json(raw):
             s = s[4:].strip()
         return _json.loads(s)
 
+def _proxy_settings(base_url, model):
+    """Clean up what was typed in the Proxy settings, per provider."""
+    base_url = (base_url or "").strip().rstrip("/")
+    if base_url.endswith("/chat/completions"):
+        base_url = base_url[:-len("/chat/completions")]
+    model = (model or "").strip()
+    # "google/..." and "anthropic/..." are OpenRouter-style names; the
+    # providers' own endpoints want the bare model name.
+    if "generativelanguage.googleapis.com" in base_url:
+        prefixes = ("models/", "google/")
+    elif "api.anthropic.com" in base_url:
+        prefixes = ("anthropic/",)
+    else:
+        prefixes = ()
+    for p in prefixes:
+        if model.startswith(p):
+            model = model[len(p):]
+    return base_url, model
+
+def _str_object(*names):
+    """Strict JSON schema: an object whose fields are all required strings."""
+    return {"type": "object", "properties": {n: {"type": "string"} for n in names},
+            "required": list(names), "additionalProperties": False}
+
+async def _proxy_chat_json(base_url, api_key, model, content, schema):
+    """One chat call that returns parsed JSON. Providers disagree on
+    response_format (Anthropic only takes json_schema, others only json_object),
+    so if one form is rejected, try the next."""
+    from openai import AsyncOpenAI, BadRequestError
+    base_url, model = _proxy_settings(base_url, model)
+    json_object = {"type": "json_object"}
+    json_schema = {"type": "json_schema",
+                   "json_schema": {"name": "result", "strict": True, "schema": schema}}
+    if "api.anthropic.com" in base_url:
+        formats = [json_schema, None]
+    else:
+        formats = [json_object, json_schema, None]
+    async with AsyncOpenAI(api_key=api_key.strip(), base_url=(base_url or None)) as client:
+        for i, fmt in enumerate(formats):
+            extra = {"response_format": fmt} if fmt else {}
+            try:
+                resp = await client.chat.completions.create(
+                    model=model, messages=[{"role": "user", "content": content}], **extra)
+                break
+            except BadRequestError as e:
+                if i == len(formats) - 1 or "response_format" not in str(e):
+                    raise
+    return _loose_json(resp.choices[0].message.content)
+
+def _proxy_error(e, base_url, model):
+    """Short, readable error for the editor (full traceback stays in the console)."""
+    base_url, model = _proxy_settings(base_url, model)
+    where = f"\n\nBase URL: {base_url or '(OpenAI default)'}\nModel: {model}"
+    status = getattr(e, "status_code", None)
+    msg = str(e)
+    page = (msg + getattr(getattr(e, "response", None), "text", "")).lower()
+    if "cloudflare" in page and "<html" in page:
+        return (f"HTTP {status}: the provider's Cloudflare protection blocked this request. "
+                "This is on the provider's side; contact them or use another provider." + where)
+    if status == 401:
+        return "HTTP 401: API key was rejected. Check the key matches this provider." + where
+    if status == 404:
+        return ("HTTP 404: address or model not found. Check the model name and that the "
+                "Base URL is complete (many providers need /v1 at the end)." + where)
+    return msg[:600] + where
+
 @app.post("/editor/proxy_ocr", tags=["editor"],
           response_description="OpenAI-compatible proxy: OCR + romaji + translation for one crop")
 async def proxy_ocr(image: UploadFile = File(...), target_lang: str = Form("English"),
@@ -207,33 +273,35 @@ async def proxy_ocr(image: UploadFile = File(...), target_lang: str = Form("Engl
             _gloss = []
         img = await image.read()
         b64 = _b64.b64encode(img).decode("ascii")
-        from openai import AsyncOpenAI
-        client = AsyncOpenAI(api_key=api_key, base_url=(base_url or None))
         prompt = _glossary_preamble(_gloss, keep_honorifics) + (
-            "This image is a cropped region from a Japanese manga page. Read ALL Japanese "
-            "text exactly as written (including small, vertical, or stylized text). Then give "
-            f"its romaji and a natural {target_lang} translation. Respond ONLY with JSON: "
-            '{"source":"...","romaji":"...","translation":"..."}. Use empty strings if no text.')
-        resp = await client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": [
-                {"type": "text", "text": prompt},
-                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
-            ]}],
-            response_format={"type": "json_object"},
-        )
-        data = _loose_json(resp.choices[0].message.content)
+            f"You are an expert Japanese-to-{target_lang} manga translator. This image is a "
+            "cropped region from a Japanese manga page. (1) Read ALL Japanese text exactly as "
+            "written, including small, vertical, or stylized text. (2) Give its romaji. "
+            f"(3) Translate it into natural, idiomatic {target_lang} the way a skilled scanlator "
+            "would: match the speaker's tone and emotion, and avoid stiff word-for-word phrasing. "
+            "Keep it SHORT — prefer the most concise natural wording so it fits a small speech "
+            "bubble; split a long thought into short lines rather than one long sentence. "
+            "Do not add notes or explanations. "
+            'Respond ONLY with JSON: {"source":"...","romaji":"...","translation":"..."}. '
+            "Use empty strings if there is no readable text.")
+        content = [
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+        ]
+        data = await _proxy_chat_json(base_url, api_key, model, content,
+                                      _str_object("source", "romaji", "translation"))
         return {"source": (data.get("source") or "").strip(),
                 "romaji": (data.get("romaji") or "").strip(),
                 "translation": (data.get("translation") or "").strip()}
     except Exception as e:
         print("[proxy_ocr error]\n" + _tb.format_exc())
-        return {"error": str(e)}
+        return {"error": _proxy_error(e, base_url, model)}
 
 @app.post("/editor/proxy_translate", tags=["editor"],
           response_description="OpenAI-compatible proxy: batch translate a page's lines")
 async def proxy_translate(req: Request):
     import traceback as _tb
+    base_url = model = ""
     try:
         body = await req.json()
         texts = body.get("texts") or []
@@ -247,21 +315,23 @@ async def proxy_translate(req: Request):
         model = body.get("model") or ""
         if not api_key or not model:
             return {"error": "Proxy not configured. Set API key and model in Proxy settings."}
-        from openai import AsyncOpenAI
-        client = AsyncOpenAI(api_key=api_key, base_url=(base_url or None))
         numbered = "\n".join(f"{i + 1}. {t}" for i, t in enumerate(texts))
         prompt = _glossary_preamble(glossary, keep_honorifics) + (
-            "These are Japanese text lines from one manga page (each line a separate bubble "
-            f"or caption). Translate each into natural {target_lang}, keeping the SAME order "
-            "and count. For each line also give its romaji. Respond ONLY with a JSON object: "
-            '{"items":[{"romaji":"...","translation":"..."}, ...]} with exactly one item per '
-            "input line.\n\n" + numbered)
-        resp = await client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": prompt}],
-            response_format={"type": "json_object"},
-        )
-        data = _loose_json(resp.choices[0].message.content)
+            f"You are an expert Japanese-to-{target_lang} manga translator. Below are Japanese "
+            "text lines from one manga page, each a separate speech bubble or caption, in order. "
+            f"Translate each into natural, idiomatic {target_lang} the way a skilled scanlator "
+            "would: preserve each speaker's tone, emotion and register, and avoid stiff literal "
+            "phrasing. Keep each line SHORT — prefer the most concise natural wording so it fits a "
+            "small bubble; split a long thought into short lines rather than one long sentence. "
+            "Keep the SAME order and the SAME "
+            "number of items — exactly one translation per input line. Also give each line's "
+            "romaji. Do not add notes or explanations. Respond ONLY with a JSON object: "
+            '{"items":[{"romaji":"...","translation":"..."}, ...]}.'
+            "\n\n" + numbered)
+        schema = {"type": "object", "required": ["items"], "additionalProperties": False,
+                  "properties": {"items": {"type": "array",
+                                           "items": _str_object("romaji", "translation")}}}
+        data = await _proxy_chat_json(base_url, api_key, model, prompt, schema)
         arr = data.get("items") if isinstance(data, dict) else (data if isinstance(data, list) else [])
         arr = arr or []
         items = []
@@ -272,7 +342,7 @@ async def proxy_translate(req: Request):
         return {"items": items}
     except Exception as e:
         print("[proxy_translate error]\n" + _tb.format_exc())
-        return {"error": str(e)}
+        return {"error": _proxy_error(e, base_url, model)}
 
 @app.post("/editor/gemini_ocr", tags=["editor"],
           response_description="Gemini vision: OCR + romaji + translation for one crop")
