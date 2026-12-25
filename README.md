@@ -6,7 +6,7 @@ reusing its text detection, OCR and inpainting, and adds a manual editing layer
 on top: select text regions, read and translate them, clean the original, and
 typeset the translation.
 
-> **Status: 0.1.0 (alpha).** This is a personal project and still rough. Expect
+> **Status: 0.1.1 (alpha).** This is a personal project and still rough. Expect
 > bugs and breaking changes.
 
 ## What it does
